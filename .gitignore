@@ -1,0 +1,25 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Kaggle credentials & cache
+~/.kaggle/kaggle.json
+.kaggle/
+kagglehub/
+
+# IDE
+.vscode/
+.idea/
+
+# macOS
+.DS_Store
