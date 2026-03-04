@@ -17,6 +17,9 @@ build/
 .kaggle/
 kagglehub/
 
+# Claude Code
+.claude/
+
 # IDE
 .vscode/
 .idea/
