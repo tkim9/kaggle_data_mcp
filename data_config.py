@@ -7,6 +7,7 @@ DATASETS = {
     "pokedex": {
         "description": "Pokedex Dataset",
         "id": "cristobalmitchell/pokedex",
-        "doc_url": "https://www.kaggle.com/datasets/cristobalmitchell/pokedex"
+        "doc_url": "https://www.kaggle.com/datasets/cristobalmitchell/pokedex",
+        "read_csv_params": {"sep": "\t", "encoding": "utf-16"},
     }
 }
