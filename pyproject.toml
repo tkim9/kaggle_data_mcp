@@ -13,14 +13,22 @@ dependencies = [
     "requests>=2.32.0",
     "beautifulsoup4>=4.12.0",
     "fastmcp>=2.0.0",
+    "pytest>=8.0.0",
 ]
 
 [project.scripts]
-kaggle-mcp = "server:run"
+kaggle-mcp = "kaggle_data_mcp.server:run"
 
 [tool.hatch.build.targets.wheel]
-packages = ["."]
-include = ["agent.py", "server.py", "main.py", "data_config.py"]
+packages = ["src/kaggle_data_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-v"
+markers = [
+    "integration: marks tests that require network/API (deselect with -m 'not integration')",
+]
 
 [build-system]
 requires = ["hatchling"]

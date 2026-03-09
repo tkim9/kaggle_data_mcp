@@ -1,28 +1,5 @@
-import sys
-import agent as _agent
-
-
-def main() -> None:
-    if len(sys.argv) < 2:
-        print("Usage: uv run python main.py <your question>")
-        print('Example: uv run python main.py "What is the average age of online shoppers?"')
-        sys.exit(0)
-
-    user_query = " ".join(sys.argv[1:])
-    print(f"Question: {user_query}\n")
-
-    result = _agent.run_query(user_query)
-
-    print("\n--- Generated SQL ---")
-    print(result.get("sql_query") or "(none)")
-    print("\n--- Results ---")
-    print(result.get("results") or "(no results)")
-    print("\n--- Final Answer ---")
-    print(result.get("final_answer") or "(none)")
-
-    if _agent.conn:
-        _agent.conn.close()
-
+"""CLI entry point. Run with: uv run python main.py \"your question\" """
+from kaggle_data_mcp.__main__ import main
 
 if __name__ == "__main__":
     main()
