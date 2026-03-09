@@ -41,12 +41,20 @@ class AgentState(TypedDict):
 # Data helpers
 # ---------------------------------------------------------------------------
 
-def load_dataset(dataset_id: str) -> pd.DataFrame:
+def load_dataset(dataset_id: str, read_csv_params: Optional[dict] = None) -> pd.DataFrame:
     path = kagglehub.dataset_download(dataset_id)
     csv_files = sorted(Path(path).glob("*.csv"))
     if not csv_files:
         raise FileNotFoundError(f"No CSV files found in dataset path: {path}")
-    return pd.read_csv(csv_files[0])
+    csv_path = csv_files[0]
+    if read_csv_params is not None:
+        return pd.read_csv(csv_path, **read_csv_params)
+    for encoding in ("utf-8", "utf-16", "latin-1"):
+        try:
+            return pd.read_csv(csv_path, encoding=encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"Could not decode {csv_path} with any supported encoding")
 
 
 def build_sqlite_conn(df: pd.DataFrame, table_name: str) -> sqlite3.Connection:
@@ -156,7 +164,7 @@ def load_schema(state: AgentState) -> dict:
     dataset = DATASETS[state["dataset_key"]]
     table_name = state["dataset_key"]
     print(f"Loading dataset: {dataset['description']} ...")
-    df = load_dataset(dataset["id"])
+    df = load_dataset(dataset["id"], dataset.get("read_csv_params"))
     conn = build_sqlite_conn(df, table_name)
     return {"schema_info": build_schema_info(df, table_name)}
 

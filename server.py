@@ -69,7 +69,8 @@ def get_dataset_schema(dataset_key: str) -> str:
         valid = ", ".join(DATASETS.keys())
         return f"Error: unknown dataset key '{dataset_key}'. Valid keys: {valid}"
     try:
-        df = load_dataset(DATASETS[dataset_key]["id"])
+        ds = DATASETS[dataset_key]
+        df = load_dataset(ds["id"], ds.get("read_csv_params"))
         return build_schema_info(df, dataset_key)
     except Exception as exc:
         logger.exception("get_dataset_schema failed")
