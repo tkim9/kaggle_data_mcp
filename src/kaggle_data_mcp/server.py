@@ -1,7 +1,9 @@
+import io
 import json
 import logging
 import sys
 
+import pandas as pd
 from dotenv import load_dotenv
 from fastmcp import FastMCP
 
@@ -16,7 +18,6 @@ logger = logging.getLogger("kaggle_data_mcp")
 
 mcp = FastMCP("kaggle-data-mcp")
 
-
 def _build_query_payload(result: dict) -> dict:
     """Normalize LangGraph output into a stable MCP response payload."""
     return {
@@ -28,17 +29,49 @@ def _build_query_payload(result: dict) -> dict:
     }
 
 
+def _to_csv_string(data_results: str | None) -> str:
+    """Parse fixed-width data_results into a CSV string (headers + rows).
+
+    Raises ValueError if data_results is empty or None.
+    """
+    if not data_results:
+        raise ValueError("No data results to export")
+
+    df = pd.read_fwf(io.StringIO(data_results))
+    return df.to_csv(index=False)
+
+
 @mcp.tool()
-def query_dataset(question: str) -> str:
+def query_dataset(question: str, output_format: str = "json") -> str:
     """Ask a natural-language question against the most relevant Kaggle dataset.
     The agent selects the dataset automatically, downloads it, converts your question
     to SQL, executes it, and returns a JSON string with:
     final_answer, data_results, sql_query, dataset_key, and error.
     The data_results field returns full rows and can be large.
+
+    Args:
+        question: Natural-language question to answer.
+        output_format: Response format — "json" (default) or "csv".
+            When "csv", the response includes a csv_content field with
+            the raw CSV string (headers + rows) that can be written directly to a file.
     """
     try:
         result = run_query(question)
-        return json.dumps(_build_query_payload(result), ensure_ascii=False)
+        payload = _build_query_payload(result)
+
+        fmt = output_format.strip().lower()
+        if fmt == "csv":
+            try:
+                payload["csv_content"] = _to_csv_string(payload.get("data_results"))
+            except ValueError as csv_exc:
+                logger.warning("CSV export failed: %s", csv_exc)
+                payload["csv_export_error"] = str(csv_exc)
+        elif fmt != "json":
+            payload["format_warning"] = (
+                f"Unrecognized output_format '{output_format}'. Returning JSON."
+            )
+
+        return json.dumps(payload, ensure_ascii=False)
     except Exception as exc:
         logger.exception("query_dataset failed")
         return json.dumps(
