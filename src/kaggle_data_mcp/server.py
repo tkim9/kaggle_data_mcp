@@ -5,8 +5,8 @@ import sys
 from dotenv import load_dotenv
 from fastmcp import FastMCP
 
-from agent import build_schema_info, load_dataset, run_query
-from data_config import DATASETS
+from kaggle_data_mcp.agent import build_schema_info, load_dataset, run_query
+from kaggle_data_mcp.data_config import DATASETS
 
 load_dotenv()
 

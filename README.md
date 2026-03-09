@@ -95,6 +95,16 @@ uv run python main.py "How many customers prefer online vs in-store shopping?"
 
 ---
 
+## Tests
+
+```bash
+uv run pytest tests -v                    # all
+uv run pytest tests/unit -v               # unit only
+uv run pytest tests/integration -v -m integration   # integration only (network/API)
+```
+
+---
+
 ## Adding datasets
 
 Edit `data_config.py`:

@@ -14,7 +14,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
 from typing_extensions import TypedDict
 
-from data_config import DATASETS
+from kaggle_data_mcp.data_config import DATASETS
 
 load_dotenv()
 
