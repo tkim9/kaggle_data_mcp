@@ -46,7 +46,12 @@ def load_dataset(dataset_id: str) -> pd.DataFrame:
     csv_files = sorted(Path(path).glob("*.csv"))
     if not csv_files:
         raise FileNotFoundError(f"No CSV files found in dataset path: {path}")
-    return pd.read_csv(csv_files[0])
+    for encoding in ("utf-8", "utf-16", "latin-1"):
+        try:
+            return pd.read_csv(csv_files[0], encoding=encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"Could not decode {csv_files[0]} with any supported encoding")
 
 
 def build_sqlite_conn(df: pd.DataFrame, table_name: str) -> sqlite3.Connection:
