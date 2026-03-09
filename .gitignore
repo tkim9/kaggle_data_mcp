@@ -27,4 +27,6 @@ kagglehub/
 # macOS
 .DS_Store
 
+# temp file
+*-temp.*
 
