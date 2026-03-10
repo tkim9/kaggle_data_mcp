@@ -1,6 +1,7 @@
 """Unit tests for server module."""
 
 import json
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -9,6 +10,7 @@ from kaggle_data_mcp.data_config import DATASETS
 from kaggle_data_mcp.server import (
     _to_csv_string,
     get_dataset_schema,
+    logger as server_logger,
     list_datasets,
     query_dataset,
 )
@@ -22,6 +24,13 @@ def test_list_datasets():
     for key in DATASETS:
         assert key in result
         assert DATASETS[key]["description"] in result
+
+
+def test_server_logger_writes_only_to_stderr():
+    """Server logger should not propagate to stdout-backed root handlers."""
+    assert server_logger.propagate is False
+    assert server_logger.handlers
+    assert all(handler.stream is sys.stderr for handler in server_logger.handlers)
 
 
 def test_get_dataset_schema_invalid_key():
