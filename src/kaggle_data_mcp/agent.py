@@ -1,5 +1,9 @@
+import asyncio
+import concurrent.futures
 import json
+import logging
 import sqlite3
+import sys
 import textwrap
 from pathlib import Path
 from typing import Optional
@@ -18,6 +22,23 @@ from kaggle_data_mcp.data_config import DATASETS
 
 load_dotenv()
 
+
+def _build_stderr_logger(name: str) -> logging.Logger:
+    """Create a logger that always writes to stderr."""
+    logger = logging.getLogger(name)
+    logger.handlers.clear()
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
+    )
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    return logger
+
+
+logger = _build_stderr_logger("kaggle_data_mcp.agent")
+
 # Single LLM instance shared across nodes
 llm = ChatAnthropic(model="claude-sonnet-4-6", temperature=0)
 
@@ -35,6 +56,8 @@ class AgentState(TypedDict):
     error: Optional[str]
     retry_count: int
     final_answer: str
+    sub_queries: list[str]
+    sub_results: list[dict]
 
 
 # ---------------------------------------------------------------------------
@@ -58,7 +81,9 @@ def load_dataset(dataset_id: str, read_csv_params: Optional[dict] = None) -> pd.
 
 
 def build_sqlite_conn(df: pd.DataFrame, table_name: str) -> sqlite3.Connection:
-    connection = sqlite3.connect(":memory:")
+    # Queries run via asyncio worker threads, so the shared in-memory connection
+    # must allow cross-thread access. Access is still serialized with a semaphore.
+    connection = sqlite3.connect(":memory:", check_same_thread=False)
     df.to_sql(table_name, connection, index=False, if_exists="replace")
     return connection
 
@@ -120,6 +145,73 @@ def fetch_doc_text(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Standalone SQL helpers (used by async sub-query execution)
+# ---------------------------------------------------------------------------
+
+def _generate_sql_for_query(
+    user_query: str,
+    schema_info: str,
+    doc_context: str,
+    error: str | None = None,
+    failed_sql: str | None = None,
+) -> str:
+    """Generate a SQLite SQL query string from a user question, schema, and doc context."""
+    system = textwrap.dedent("""
+        You are an expert SQL assistant. Given a database schema, optional dataset
+        documentation explaining column meanings, and a user question, generate a
+        single valid SQLite SQL query that answers the question.
+        Return ONLY the raw SQL query — no markdown fences, no explanation, no extra text.
+    """).strip()
+
+    doc_section = ""
+    if doc_context:
+        doc_section = (
+            "\n\nDataset documentation (use this to understand column meanings):\n"
+            + doc_context[:2000]
+            + "\n"
+        )
+
+    error_context = ""
+    if error:
+        error_context = (
+            f"\n\nThe previous SQL query failed:\n{failed_sql or ''}"
+            f"\nError: {error}\nPlease fix the query."
+        )
+
+    human_content = (
+        f"Schema:\n{schema_info}"
+        f"{doc_section}\n"
+        f"Question: {user_query}"
+        f"{error_context}"
+    )
+
+    messages = [SystemMessage(content=system), HumanMessage(content=human_content)]
+    response = llm.invoke(messages)
+    raw_sql = response.content.strip()
+
+    # Strip accidental markdown fences
+    if raw_sql.startswith("```"):
+        lines = raw_sql.splitlines()
+        inner = lines[1:-1] if lines[-1].strip() == "```" else lines[1:]
+        raw_sql = "\n".join(inner).strip()
+
+    return raw_sql
+
+
+def _execute_sql_for_query(sql: str) -> dict:
+    """Execute a SQL query against the module-level conn. Returns {"results": ..., "error": ...}."""
+    try:
+        cursor = conn.cursor()
+        cursor.execute(sql)
+        rows = cursor.fetchall()
+        col_names = [desc[0] for desc in cursor.description]
+        result_str = pd.DataFrame(rows, columns=col_names).to_string(index=False)
+        return {"results": result_str, "error": None}
+    except Exception as exc:
+        return {"results": None, "error": str(exc)}
+
+
+# ---------------------------------------------------------------------------
 # Graph nodes
 # ---------------------------------------------------------------------------
 
@@ -144,7 +236,7 @@ def select_dataset(state: AgentState) -> dict:
     key = response.content.strip().strip('"')
     if key not in DATASETS:
         key = next(iter(DATASETS))
-    print(f"Selected dataset: \"{key}\" ({DATASETS[key]['description']})")
+    logger.info("Selected dataset: \"%s\" (%s)", key, DATASETS[key]['description'])
     return {"dataset_key": key}
 
 
@@ -153,7 +245,7 @@ def load_doc(state: AgentState) -> dict:
     doc_url = DATASETS[state["dataset_key"]].get("doc_url", "")
     if not doc_url:
         return {"doc_context": ""}
-    print(f"Fetching documentation from {doc_url} ...")
+    logger.info("Fetching documentation from %s ...", doc_url)
     doc_text = fetch_doc_text(doc_url)
     return {"doc_context": doc_text}
 
@@ -163,74 +255,155 @@ def load_schema(state: AgentState) -> dict:
     global conn
     dataset = DATASETS[state["dataset_key"]]
     table_name = state["dataset_key"]
-    print(f"Loading dataset: {dataset['description']} ...")
+    logger.info("Loading dataset: %s ...", dataset['description'])
     df = load_dataset(dataset["id"], dataset.get("read_csv_params"))
     conn = build_sqlite_conn(df, table_name)
     return {"schema_info": build_schema_info(df, table_name)}
 
 
-def generate_sql(state: AgentState) -> dict:
-    """Generate a SQLite SQL query from the user question, schema, and doc context."""
+def decompose_query(state: AgentState) -> dict:
+    """Decompose the user query into sub-queries if needed."""
     system = textwrap.dedent("""
-        You are an expert SQL assistant. Given a database schema, optional dataset
-        documentation explaining column meanings, and a user question, generate a
-        single valid SQLite SQL query that answers the question.
-        Return ONLY the raw SQL query — no markdown fences, no explanation, no extra text.
+        You are a query decomposition expert. Given a user question and a database
+        schema, decide if the question requires multiple SQL queries to answer
+        comprehensively. If yes, return a JSON array of sub-question strings.
+        If no, return a JSON array with the original question as the only element.
+        Return ONLY a JSON array, no extra text.
     """).strip()
 
-    doc_section = ""
-    if state.get("doc_context"):
-        doc_section = (
-            "\n\nDataset documentation (use this to understand column meanings):\n"
-            + state["doc_context"][:2000]
-            + "\n"
-        )
-
-    error_context = ""
-    if state.get("error"):
-        error_context = (
-            f"\n\nThe previous SQL query failed:\n{state.get('sql_query', '')}"
-            f"\nError: {state['error']}\nPlease fix the query."
-        )
-
     human_content = (
-        f"Schema:\n{state['schema_info']}"
-        f"{doc_section}\n"
-        f"Question: {state['user_query']}"
-        f"{error_context}"
+        f"Schema:\n{state['schema_info']}\n\n"
+        f"User question: {state['user_query']}"
     )
 
     messages = [SystemMessage(content=system), HumanMessage(content=human_content)]
     response = llm.invoke(messages)
-    raw_sql = response.content.strip()
 
-    # Strip accidental markdown fences
-    if raw_sql.startswith("```"):
-        lines = raw_sql.splitlines()
-        inner = lines[1:-1] if lines[-1].strip() == "```" else lines[1:]
-        raw_sql = "\n".join(inner).strip()
-
-    return {"sql_query": raw_sql, "error": None}
-
-
-def execute_sql(state: AgentState) -> dict:
     try:
-        cursor = conn.cursor()
-        cursor.execute(state["sql_query"])
-        rows = cursor.fetchall()
-        col_names = [desc[0] for desc in cursor.description]
-        result_str = pd.DataFrame(rows, columns=col_names).to_string(index=False)
-        return {"results": result_str, "error": None}
-    except Exception as exc:
-        return {
-            "results": None,
-            "error": str(exc),
-            "retry_count": state["retry_count"] + 1,
-        }
+        sub_queries = json.loads(response.content.strip())
+        if not isinstance(sub_queries, list) or len(sub_queries) == 0:
+            sub_queries = [state["user_query"]]
+    except (json.JSONDecodeError, TypeError):
+        sub_queries = [state["user_query"]]
+
+    # Cap at 6 sub-queries
+    sub_queries = sub_queries[:6]
+    logger.info("Decomposed into %d sub-queries: %s", len(sub_queries), sub_queries)
+    return {"sub_queries": sub_queries}
+
+
+async def _run_single_subquery(
+    sub_query: str,
+    schema_info: str,
+    doc_context: str,
+    db_semaphore: asyncio.Semaphore,
+) -> dict:
+    """Run a single sub-query with up to 3 retry attempts."""
+    error, failed_sql = None, None
+    sql = ""
+    for attempt in range(3):
+        sql = await asyncio.to_thread(
+            _generate_sql_for_query, sub_query, schema_info, doc_context, error, failed_sql
+        )
+        async with db_semaphore:
+            result = await asyncio.to_thread(_execute_sql_for_query, sql)
+        if result["error"] is None:
+            return {"sub_query": sub_query, "sql_query": sql, "results": result["results"], "error": None}
+        error = result["error"]
+        failed_sql = sql
+    return {"sub_query": sub_query, "sql_query": sql, "results": None, "error": error}
+
+
+def _run_async(coro):
+    """Run a coroutine, handling both sync and async calling contexts.
+
+    When called from within a running event loop (e.g. FastMCP), spins up
+    a new thread with its own loop so asyncio.run() doesn't conflict.
+    """
+    try:
+        asyncio.get_running_loop()
+        # Already inside an event loop — run in a separate thread
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    except RuntimeError:
+        # No running loop — safe to call asyncio.run directly
+        return asyncio.run(coro)
+
+
+def execute_subqueries(state: AgentState) -> dict:
+    """Execute all sub-queries concurrently with async gather."""
+    db_semaphore = asyncio.Semaphore(1)
+
+    async def _run_all():
+        tasks = [
+            _run_single_subquery(sq, state["schema_info"], state["doc_context"], db_semaphore)
+            for sq in state["sub_queries"]
+        ]
+        return await asyncio.gather(*tasks)
+
+    sub_results = _run_async(_run_all())
+
+    # Build backward-compatible fields
+    sql_parts = []
+    result_parts = []
+    last_error = None
+    any_success = False
+
+    for sr in sub_results:
+        sql_parts.append(sr["sql_query"])
+        if sr["error"] is None:
+            any_success = True
+            result_parts.append(
+                f'--- Sub-query: "{sr["sub_query"]}" ---\n'
+                f"SQL: {sr['sql_query']}\n"
+                f"Results:\n{sr['results']}"
+            )
+        else:
+            last_error = sr["error"]
+            result_parts.append(
+                f'--- Sub-query: "{sr["sub_query"]}" ---\n'
+                f"SQL: {sr['sql_query']}\n"
+                f"Error: {sr['error']}"
+            )
+
+    combined_sql = "\n\n---\n\n".join(sql_parts)
+    combined_results = "\n\n".join(result_parts) if result_parts else None
+    combined_error = None if any_success else last_error
+
+    return {
+        "sub_results": list(sub_results),
+        "sql_query": combined_sql,
+        "results": combined_results,
+        "error": combined_error,
+    }
 
 
 def format_answer(state: AgentState) -> dict:
-    if state.get("error"):
+    sub_results = state.get("sub_results", [])
+
+    if sub_results and len(sub_results) > 1:
+        # Multi sub-query: synthesize results
+        parts = []
+        for sr in sub_results:
+            if sr["error"] is None:
+                parts.append(
+                    f'Sub-query: "{sr["sub_query"]}"\n'
+                    f"SQL: {sr['sql_query']}\n"
+                    f"Results:\n{sr['results']}"
+                )
+            else:
+                parts.append(
+                    f'Sub-query: "{sr["sub_query"]}"\n'
+                    f"SQL: {sr['sql_query']}\n"
+                    f"Error: {sr['error']}"
+                )
+        combined = "\n\n---\n\n".join(parts)
+        human_content = (
+            f"The user asked: {state['user_query']}\n\n"
+            f"The following sub-queries were executed:\n\n{combined}\n\n"
+            f"Synthesize these sub-query results into a comprehensive answer."
+        )
+    elif state.get("error"):
         human_content = (
             f"The user asked: {state['user_query']}\n\n"
             f"SQL execution failed after retries. Last error: {state['error']}\n"
@@ -243,20 +416,9 @@ def format_answer(state: AgentState) -> dict:
             f"Query results:\n{state['results']}\n\n"
             f"Provide a clear, concise natural-language answer based on the results."
         )
+
     response = llm.invoke([HumanMessage(content=human_content)])
     return {"final_answer": response.content.strip()}
-
-
-# ---------------------------------------------------------------------------
-# Router
-# ---------------------------------------------------------------------------
-
-def should_retry(state: AgentState) -> str:
-    if state.get("error") is None:
-        return "format_answer"
-    if state["retry_count"] < 3:
-        return "generate_sql"
-    return "format_answer"
 
 
 # ---------------------------------------------------------------------------
@@ -266,20 +428,20 @@ def should_retry(state: AgentState) -> str:
 def build_graph() -> StateGraph:
     builder = StateGraph(AgentState)
 
-    builder.add_node("select_dataset", select_dataset)
-    builder.add_node("load_doc",       load_doc)
-    builder.add_node("load_schema",    load_schema)
-    builder.add_node("generate_sql",   generate_sql)
-    builder.add_node("execute_sql",    execute_sql)
-    builder.add_node("format_answer",  format_answer)
+    builder.add_node("select_dataset",     select_dataset)
+    builder.add_node("load_doc",           load_doc)
+    builder.add_node("load_schema",        load_schema)
+    builder.add_node("decompose_query",    decompose_query)
+    builder.add_node("execute_subqueries", execute_subqueries)
+    builder.add_node("format_answer",      format_answer)
 
-    builder.add_edge(START,            "select_dataset")
-    builder.add_edge("select_dataset", "load_doc")
-    builder.add_edge("load_doc",       "load_schema")
-    builder.add_edge("load_schema",    "generate_sql")
-    builder.add_edge("generate_sql",   "execute_sql")
-    builder.add_conditional_edges("execute_sql", should_retry)
-    builder.add_edge("format_answer",  END)
+    builder.add_edge(START,                "select_dataset")
+    builder.add_edge("select_dataset",     "load_doc")
+    builder.add_edge("load_doc",           "load_schema")
+    builder.add_edge("load_schema",        "decompose_query")
+    builder.add_edge("decompose_query",    "execute_subqueries")
+    builder.add_edge("execute_subqueries", "format_answer")
+    builder.add_edge("format_answer",      END)
 
     return builder.compile()
 
@@ -299,5 +461,7 @@ def run_query(question: str) -> dict:
         "error":        None,
         "retry_count":  0,
         "final_answer": "",
+        "sub_queries":  [],
+        "sub_results":  [],
     }
     return graph.invoke(initial_state)

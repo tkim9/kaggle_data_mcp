@@ -12,9 +12,22 @@ from kaggle_data_mcp.data_config import DATASETS
 
 load_dotenv()
 
-logging.basicConfig(stream=sys.stderr, level=logging.INFO,
-                    format="%(asctime)s %(name)s %(levelname)s %(message)s")
-logger = logging.getLogger("kaggle_data_mcp")
+
+def _build_stderr_logger(name: str) -> logging.Logger:
+    """Create a logger that always writes to stderr."""
+    logger = logging.getLogger(name)
+    logger.handlers.clear()
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
+    )
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    return logger
+
+
+logger = _build_stderr_logger("kaggle_data_mcp")
 
 mcp = FastMCP("kaggle-data-mcp")
 
